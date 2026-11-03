@@ -94,6 +94,10 @@ static NSString *CYShortName(NSString *name) {
 
 /* ---------------- 通用 IMP ---------------- */
 
+/* 底部 tab 精简：didMoveToWindow 钩子会用到，先声明 */
+static BOOL CYIsTabTag(NSInteger tag);
+static void CYCompactTabBarFromButton(UIView *btn);
+
 static void CYNoop(id self_, SEL _cmd, ...) { (void)self_; (void)_cmd; }
 static id CYNil(id self_, SEL _cmd, ...) { (void)self_; (void)_cmd; return nil; }
 static BOOL CYYES(id self_, SEL _cmd, ...) { (void)self_; (void)_cmd; return YES; }
@@ -271,8 +275,6 @@ static void CYHookSvipBadges(void) {
 }
 
 /* ---------------- 推广行：高度归零 ---------------- */
-
-static void CYCompactTabBarFromButton(UIView *btn);
 
 /* 需要塌陷的 cell 类名 */
 static BOOL CYIsPromoCell(NSString *shortName) {
