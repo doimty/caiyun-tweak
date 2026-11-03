@@ -653,9 +653,10 @@ static void CYHookTabBar(void) {
         CY_LOG(@"hook %@", name);
     }
 
-    /* 3. 首帧兜底：只跑一次，不再用 1 秒定时器反复冲刷（之前那才是抖动来源） */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
+    /* 3. hook 装好后主动触发一次重建：
+         如果 App 已经抢在我们前面用 4 项建好了底部栏，这里让它按 3 项重算。
+         不等到用户点 tab，也不靠定时器反复冲刷。 */
+    dispatch_async(dispatch_get_main_queue(), ^{
         for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
             if (![scene isKindOfClass:[UIWindowScene class]]) continue;
             for (UIWindow *w in ((UIWindowScene *)scene).windows) {
@@ -663,6 +664,12 @@ static void CYHookTabBar(void) {
                 if (object_getClass(root) != tbCls) continue;
                 CYForceHideChatFlag(root);
                 CYDropChatFromButtonArray(root);
+                /* 让 App 自己重建底部栏（此时数组已是 3 项） */
+                SEL refresh = NSSelectorFromString(@"refreshBottomView");
+                if ([root respondsToSelector:refresh]) {
+                    ((void (*)(id, SEL))objc_msgSend)(root, refresh);
+                    CY_LOG(@"tab: forced refreshBottomView");
+                }
                 CYCompactTabBar(root);
             }
         }
@@ -730,22 +737,46 @@ static void CYInstall(void) {
     CY_LOG(@"---- install done ----");
 }
 
+/* 轮询等某个类注册，一出现立刻回调 —— 比固定 dispatch_after 早得多。
+   日志实测过：底部栏在 App 启动早期就建好了，固定 0.15s 常常赶不及
+   （hook 装完时「小助手」已经按 4 等分画完，这就是残留的延迟感）。 */
+static void CYWaitForClass(NSString *suffix, void (^onReady)(Class), int triesLeft) {
+    if (triesLeft <= 0) {
+        CY_LOG(@"waitTimeout %@", suffix);
+        return;
+    }
+    Class found = CYFindClass(suffix);
+    if (found) {
+        onReady(found);
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4ull * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        CYWaitForClass(suffix, onReady, triesLeft - 1);
+    });
+}
+
 __attribute__((constructor))
 static void CaiyunAdFreeInit(void) {
     @autoreleasepool {
-        /* 第一步：立刻装 UIView didMoveToWindow。
-           它只依赖 UIKit，不依赖 App 的类，所以能抢在第一帧之前生效，
-           tab 精简和 SVIP 角标都不用等 —— 否则会先画出 4 等分再纠正。 */
+        /* 第一步：立刻装 UIView didMoveToWindow（只依赖 UIKit，第一帧之前生效） */
         @try { CYInstallEarlyHooks(); }
         @catch (NSException *e) { CY_LOG(@"early hooks failed: %@", e); }
 
-        /* 第二步：需要 App 自己类的 hook（会员 / 广告 / 表格），
-           这些类可能还没注册，稍等一下。 */
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
+        /* 第二步：tab 栏优先 —— 类一注册就 hook，抢在它建按钮之前。
+           4ms × 750 ≈ 3 秒上限，够覆盖 App 冷启动。 */
+        CYWaitForClass(@"CYTabBarController", ^(Class cls) {
+            (void)cls;
+            @try { CYHookTabBar(); }
+            @catch (NSException *e) { CY_LOG(@"tabbar hook failed: %@", e); }
+        }, 750);
+
+        /* 第三步：其余需要 App 类的 hook（会员 / 广告 / 表格），同样轮询 */
+        CYWaitForClass(@"CYUserManager", ^(Class cls) {
+            (void)cls;
             @try { CYInstall(); }
             @catch (NSException *e) { CY_LOG(@"install failed: %@", e); }
-        });
+        }, 750);
     }
 }
 
