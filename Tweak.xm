@@ -369,40 +369,45 @@ static BOOL CYIsTabTag(NSInteger tag) {
         || tag == CY_TAB_TAG_CHAT || tag == CY_TAB_TAG_MINE;
 }
 
-static void CYCompactTabBar(UIView *rootView) {
-    if (!rootView) return;
+static void CYCompactTabBar(UIView *tabbarRoot) {
+    if (!tabbarRoot) return;
 
-    NSMutableArray<UIButton *> *found = [NSMutableArray array];
-    CYWalkViews(rootView, ^(UIView *v) {
-        if (![v isKindOfClass:[UIButton class]]) return;
-        if (!CYIsTabTag(v.tag)) return;
-        [found addObject:(UIButton *)v];
+    /* 底部栏是自绘的：找到第一个直接包含 tag=100..104 子按钮的容器 */
+    __block UIView *container = nil;
+    CYWalkViews(tabbarRoot, ^(UIView *v) {
+        if (container) return;
+        NSInteger hits = 0;
+        for (UIView *sub in v.subviews) {
+            if (CYIsTabTag(sub.tag)) hits++;
+        }
+        if (hits >= 2) container = v;
     });
-    if (found.count < 2) return;
+    if (!container) return;
 
     UIButton *chatBtn = nil;
     NSMutableArray<UIButton *> *keep = [NSMutableArray array];
-    for (UIButton *b in found) {
+    for (UIView *sub in container.subviews) {
+        if (!CYIsTabTag(sub.tag)) continue;
+        if (![sub isKindOfClass:[UIButton class]]) continue;
+        UIButton *b = (UIButton *)sub;
         if (b.tag == CY_TAB_TAG_CHAT) chatBtn = b;
         else [keep addObject:b];
     }
+    if (keep.count < 2) return;
 
-    /* 藏掉「小助手」 */
-    if (chatBtn && !chatBtn.hidden) {
+    /* 藏掉「小助手」—— 不能 removeFromSuperview，CYButton 的自定义清理会阻塞主线程 */
+    if (chatBtn && (!chatBtn.hidden || chatBtn.alpha > 0.0)) {
         chatBtn.hidden = YES;
         chatBtn.alpha = 0.0;
         chatBtn.userInteractionEnabled = NO;
         CY_LOG(@"tab: hide 小助手");
     }
-    if (keep.count < 2) return;
 
-    /* 均分重排；已经是目标宽度就不再动，避免反复触发布局 */
-    UIView *container = keep.firstObject.superview;
-    if (!container) return;
     CGFloat totalW = container.bounds.size.width;
     if (totalW < 1.0) return;
     CGFloat cellW = totalW / keep.count;
 
+    /* 已经排好就别再动，避免每帧都触发布局 */
     BOOL needRelayout = NO;
     for (UIButton *b in keep) {
         if (fabs(b.frame.size.width - cellW) > 0.5) { needRelayout = YES; break; }
@@ -415,7 +420,7 @@ static void CYCompactTabBar(UIView *rootView) {
         b.frame = CGRectMake(x, f.origin.y, cellW, f.size.height);
         x += cellW;
     }
-    CY_LOG(@"tab: reflow %lu buttons -> %.1f each", (unsigned long)keep.count, cellW);
+    CY_LOG(@"tab: reflow %lu -> %.1f each", (unsigned long)keep.count, cellW);
 }
 
 static void CYHookTabBar(void) {
@@ -433,6 +438,7 @@ static void CYHookTabBar(void) {
         ((void (*)(id, SEL))sOrigLayout)(self_, @selector(viewDidLayoutSubviews));
         CYCompactTabBar(self_.view);
     }));
+    CY_LOG(@"hook viewDidLayoutSubviews");
 
     /* 再兜一层：定时兜底（切页 / 刷新底部栏都会重建 frame） */
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
@@ -444,8 +450,7 @@ static void CYHookTabBar(void) {
             if (![scene isKindOfClass:[UIWindowScene class]]) continue;
             for (UIWindow *w in ((UIWindowScene *)scene).windows) {
                 if (w.hidden) continue;
-                UIViewController *root = w.rootViewController;
-                if (object_getClass(root) == tbCls) CYCompactTabBar(root.view);
+                CYCompactTabBar(w);
             }
         }
     });
