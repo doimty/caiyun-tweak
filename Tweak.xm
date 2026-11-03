@@ -256,8 +256,7 @@ static void CYInstallEarlyHooks(void) {
     done = YES;
 
     Method m = class_getInstanceMethod([UIView class], @selector(didMoveToWindow));
-    if (!m) return;
-    IMP orig = method_getImplementation(m);
+    if (!m) return;    IMP orig = method_getImplementation(m);
     static IMP sOrigDidMove;
     sOrigDidMove = orig;
 
@@ -607,6 +606,13 @@ static void CYForceHideChatFlag(id tbController) {
 }
 
 static void CYHookTabBar(void) {
+    /* 幂等保护：这个方法会被两条路径调用（轮询 + CYInstall）。
+       重复 hook 会把 static 保存的原 IMP 覆盖成「我们自己的包装函数」，
+       包装函数再调它自己 → 无限递归 → 栈溢出崩溃。 */
+    static BOOL sTabBarHooked = NO;
+    if (sTabBarHooked) { CY_LOG(@"tabbar already hooked (skip)"); return; }
+    sTabBarHooked = YES;
+
     Class tbCls = CYFindClass(@"CYTabBarController");
     if (!tbCls) { CY_LOG(@"no CYTabBarController"); return; }
 
@@ -718,7 +724,12 @@ static void CYBlockAdFactory(void) {
 /* ---------------- 入口 ---------------- */
 
 static void CYInstall(void) {
-    CY_LOG(@"---- install begin (v1.1.0) ----");
+    /* 幂等保护：轮询与 CYInstall 可能都触发到这里 */
+    static BOOL sInstalled = NO;
+    if (sInstalled) { CY_LOG(@"install skipped (already done)"); return; }
+    sInstalled = YES;
+
+    CY_LOG(@"---- install begin (v1.2.0) ----");
     Class mgr = CYFindClass(@"CYUserManager");
     Class user = CYFindClass(@"CYUser");
     Class vc0 = CYFindClass(@"CYConfigureViewController");
