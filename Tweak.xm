@@ -97,6 +97,8 @@ static NSString *CYShortName(NSString *name) {
 /* 底部 tab 精简：didMoveToWindow 钩子会用到，先声明 */
 static BOOL CYIsTabTag(NSInteger tag);
 static void CYCompactTabBarFromButton(UIView *btn);
+static void CYDropChatFromButtonArray(id tbController);
+static void CYForceHideChatFlag(id tbController);
 
 static void CYNoop(id self_, SEL _cmd, ...) { (void)self_; (void)_cmd; }
 static id CYNil(id self_, SEL _cmd, ...) { (void)self_; (void)_cmd; return nil; }
@@ -224,6 +226,28 @@ static void CYHideSvipBadgeOnCell(id cell) {
     }
 }
 
+/* 从任意视图沿响应链找 CYTabBarController。
+   用类名后缀判断，避免依赖 objc_getClass（Swift 运行时名是 _TtC...）。 */
+static id CYFindTabBarControllerFromView(UIView *v) {
+    UIResponder *r = v;
+    for (int i = 0; i < 32 && r; i++) {
+        if ([r isKindOfClass:[UIViewController class]]) {
+            NSString *cn = NSStringFromClass(object_getClass(r));
+            if ([cn hasSuffix:@"CYTabBarController"]) return r;
+        }
+        r = [r nextResponder];
+    }
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            UIViewController *root = w.rootViewController;
+            NSString *cn = NSStringFromClass(object_getClass(root));
+            if ([cn hasSuffix:@"CYTabBarController"]) return root;
+        }
+    }
+    return nil;
+}
+
 /* 早期钩子：只依赖 UIView，不依赖 App 的类，所以在 constructor 里立刻装 —— 
    否则 tab 会先按 4 等分画出来再被纠正，看到的就是「延迟隐藏」。 */
 static void CYInstallEarlyHooks(void) {
@@ -238,12 +262,22 @@ static void CYInstallEarlyHooks(void) {
     sOrigDidMove = orig;
 
     method_setImplementation(m, imp_implementationWithBlock(^(UIView *self_) {
-        ((void (*)(id, SEL))sOrigDidMove)(self_, @selector(didMoveToWindow));
-        /* 底部 tab 按钮上屏时立刻精简 */
+        /* 顺序很关键：tab 按钮要先把它从 App 的布局数组里摘掉，
+           再走原 didMoveToWindow —— 这样 App 自己的第一次布局就按 3 项算，
+           不会出现「先画 4 等分再纠正」的延迟。 */
         if ([self_ isKindOfClass:[UIButton class]] && CYIsTabTag(self_.tag)) {
+            id tb = CYFindTabBarControllerFromView(self_);
+            if (tb) {
+                CYForceHideChatFlag(tb);
+                CYDropChatFromButtonArray(tb);
+            }
+            ((void (*)(id, SEL))sOrigDidMove)(self_, @selector(didMoveToWindow));
             CYCompactTabBarFromButton(self_);
             return;
         }
+
+        ((void (*)(id, SEL))sOrigDidMove)(self_, @selector(didMoveToWindow));
+
         /* SVIP 角标：按类名后缀判断，早期类可能还没注册也能命中 */
         NSString *cn = NSStringFromClass(object_getClass(self_));
         if ([cn hasSuffix:@"CYMapItemToastCellV2"]) CYHideSvipBadgeOnCell(self_);
@@ -609,9 +643,10 @@ static void CYHookTabBar(void) {
         if (idx >= 4) continue;
         sOrig[idx] = orig;
         IMP newImp = imp_implementationWithBlock(^(UIViewController *self_) {
-            ((void (*)(id, SEL))sOrig[idx])(self_, sel);
+            /* 先摘数组、再让 App 自己布局 —— 它算出来的就是 3 等分，无需事后纠正 */
             CYForceHideChatFlag(self_);
             CYDropChatFromButtonArray(self_);
+            ((void (*)(id, SEL))sOrig[idx])(self_, sel);
             CYCompactTabBar(self_);
         });
         method_setImplementation(m, newImp);
