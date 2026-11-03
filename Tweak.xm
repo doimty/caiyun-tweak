@@ -373,12 +373,14 @@ static BOOL CYIsTabTag(NSInteger tag) {
    （tb.view 只有一个隐藏的 UITabBar，底部栏是另挂的一个 UIView） */
 static UIView *CYBottomBarView(id self_) {
     if (!self_) return nil;
-    Ivar iv = class_getInstanceVariable(object_getClass(self_), "_bottomBarView");
-    if (!iv) return nil;
+    Class cls = object_getClass(self_);
+    Ivar iv = class_getInstanceVariable(cls, "_bottomBarView");
+    if (!iv) { CY_LOG(@"tab: no _bottomBarView ivar on %@", NSStringFromClass(cls)); return nil; }
     ptrdiff_t off = ivar_getOffset(iv);
     void *slot = (uint8_t *)(__bridge void *)self_ + off;
     id v = (__bridge id)(*(void **)slot);
-    return [v isKindOfClass:[UIView class]] ? (UIView *)v : nil;
+    if (![v isKindOfClass:[UIView class]]) { CY_LOG(@"tab: _bottomBarView not UIView"); return nil; }
+    return (UIView *)v;
 }
 
 static void CYCompactTabBar(id self_) {
@@ -401,7 +403,7 @@ static void CYCompactTabBar(id self_) {
             if (container) break;
         }
     }
-    if (!container) return;
+    if (!container) { CY_LOG(@"tab: no container"); return; }
 
     UIButton *chatBtn = nil;
     NSMutableArray<UIButton *> *keep = [NSMutableArray array];
@@ -412,7 +414,7 @@ static void CYCompactTabBar(id self_) {
         if (b.tag == CY_TAB_TAG_CHAT) chatBtn = b;
         else [keep addObject:b];
     }
-    if (keep.count < 2) return;
+    if (keep.count < 2) { CY_LOG(@"tab: keep=%lu", (unsigned long)keep.count); return; }
 
     /* 藏掉「小助手」—— 不能 removeFromSuperview，CYButton 的自定义清理会阻塞主线程 */
     if (chatBtn && (!chatBtn.hidden || chatBtn.alpha > 0.0)) {
@@ -424,7 +426,7 @@ static void CYCompactTabBar(id self_) {
     }
 
     CGFloat totalW = container.bounds.size.width;
-    if (totalW < 1.0) return;
+    if (totalW < 1.0) { CY_LOG(@"tab: width=%.1f", totalW); return; }
     CGFloat cellW = totalW / keep.count;
 
     /* 已经排好就别再动，避免每帧都触发布局 */
