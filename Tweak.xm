@@ -116,23 +116,20 @@ static NSString *CYKey(NSInteger sec, NSInteger row) {
     return [NSString stringWithFormat:@"%ld:%ld", (long)sec, (long)row];
 }
 
-static void CYReloadMine(void) {
+/* 触发 reload 的那张 table 直接由 cellForRow 传进来 —— 不需要遍历窗口树
+   （UIApplication.windows 在 iOS 15 起 deprecated，-Werror 会直接编译失败） */
+static void CYReloadTable(UITableView *tv) {
     static BOOL pending = NO;
-    if (pending) return;
+    if (!tv || pending) return;
     pending = YES;
+    __weak UITableView *weakTV = tv;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         pending = NO;
-        for (UIWindow *w in [UIApplication sharedApplication].windows) {
-            for (UIView *v in w.subviews) {
-                if (![v isKindOfClass:[UITableView class]]) continue;
-                UITableView *tv = (UITableView *)v;
-                if ([[CYShortName(NSStringFromClass([tv.dataSource class])) copy]
-                     isEqualToString:@"CYConfigureViewController"]) {
-                    [tv reloadData];
-                    CY_LOG(@"reload promo table");
-                }
-            }
+        UITableView *strong = weakTV;
+        if (strong) {
+            [strong reloadData];
+            CY_LOG(@"reload promo table");
         }
     });
 }
@@ -170,7 +167,7 @@ static void CYHookPromoRows(void) {
             if (![PromoRows() containsObject:k]) {
                 [PromoRows() addObject:k];
                 CY_LOG(@"promo row marked: %@", k);
-                CYReloadMine();
+                CYReloadTable(tv);
             }
             return cell;
         });
