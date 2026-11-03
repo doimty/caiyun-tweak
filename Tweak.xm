@@ -345,6 +345,114 @@ static void CYHookPromoRows(void) {
     }
 }
 
+/* ---------------- 底部 TabBar：精简掉「小助手」 ----------------
+   底部栏是 CYTabBarController 自绘的，4 个 CYButton 平铺在 bottomBarView 里，
+   tag 固定为 100/101/103/104（102「发现」被 isShowFound=0 关掉了）。
+   不能 removeFromSuperview：CYButton 的自定义清理里有阻塞，会卡死主线程。
+   所以只 hidden + alpha=0 + 关交互，再把剩下 3 个均分重排吃掉空位。
+   （isShowChat 开关只改状态不重建按钮，refreshShowChat 会同步等网络，别调用。）
+   ---------------------------------------------------------------- */
+
+#define CY_TAB_TAG_WEATHER 100
+#define CY_TAB_TAG_MAP     101
+#define CY_TAB_TAG_CHAT    103
+#define CY_TAB_TAG_MINE    104
+
+static void CYWalkViews(UIView *root, void (^blk)(UIView *)) {
+    if (!root) return;
+    blk(root);
+    for (UIView *sub in root.subviews) CYWalkViews(sub, blk);
+}
+
+static BOOL CYIsTabTag(NSInteger tag) {
+    return tag == CY_TAB_TAG_WEATHER || tag == CY_TAB_TAG_MAP
+        || tag == CY_TAB_TAG_CHAT || tag == CY_TAB_TAG_MINE;
+}
+
+static void CYCompactTabBar(UIView *rootView) {
+    if (!rootView) return;
+
+    NSMutableArray<UIButton *> *found = [NSMutableArray array];
+    CYWalkViews(rootView, ^(UIView *v) {
+        if (![v isKindOfClass:[UIButton class]]) return;
+        if (!CYIsTabTag(v.tag)) return;
+        [found addObject:(UIButton *)v];
+    });
+    if (found.count < 2) return;
+
+    UIButton *chatBtn = nil;
+    NSMutableArray<UIButton *> *keep = [NSMutableArray array];
+    for (UIButton *b in found) {
+        if (b.tag == CY_TAB_TAG_CHAT) chatBtn = b;
+        else [keep addObject:b];
+    }
+
+    /* 藏掉「小助手」 */
+    if (chatBtn && !chatBtn.hidden) {
+        chatBtn.hidden = YES;
+        chatBtn.alpha = 0.0;
+        chatBtn.userInteractionEnabled = NO;
+        CY_LOG(@"tab: hide 小助手");
+    }
+    if (keep.count < 2) return;
+
+    /* 均分重排；已经是目标宽度就不再动，避免反复触发布局 */
+    UIView *container = keep.firstObject.superview;
+    if (!container) return;
+    CGFloat totalW = container.bounds.size.width;
+    if (totalW < 1.0) return;
+    CGFloat cellW = totalW / keep.count;
+
+    BOOL needRelayout = NO;
+    for (UIButton *b in keep) {
+        if (fabs(b.frame.size.width - cellW) > 0.5) { needRelayout = YES; break; }
+    }
+    if (!needRelayout) return;
+
+    CGFloat x = 0;
+    for (UIButton *b in keep) {
+        CGRect f = b.frame;
+        b.frame = CGRectMake(x, f.origin.y, cellW, f.size.height);
+        x += cellW;
+    }
+    CY_LOG(@"tab: reflow %lu buttons -> %.1f each", (unsigned long)keep.count, cellW);
+}
+
+static void CYHookTabBar(void) {
+    Class tbCls = CYFindClass(@"CYTabBarController");
+    if (!tbCls) { CY_LOG(@"no CYTabBarController"); return; }
+
+    Method m = class_getInstanceMethod(tbCls, @selector(viewDidLayoutSubviews));
+    if (!m) { CY_LOG(@"no viewDidLayoutSubviews"); return; }
+
+    IMP orig = method_getImplementation(m);
+    static IMP sOrigLayout;
+    sOrigLayout = orig;
+
+    method_setImplementation(m, imp_implementationWithBlock(^(UIViewController *self_) {
+        ((void (*)(id, SEL))sOrigLayout)(self_, @selector(viewDidLayoutSubviews));
+        CYCompactTabBar(self_.view);
+    }));
+
+    /* 再兜一层：定时兜底（切页 / 刷新底部栏都会重建 frame） */
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                     dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 1ull * NSEC_PER_SEC),
+                              1ull * NSEC_PER_SEC, 100ull * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.hidden) continue;
+                UIViewController *root = w.rootViewController;
+                if (object_getClass(root) == tbCls) CYCompactTabBar(root.view);
+            }
+        }
+    });
+    dispatch_resume(timer);
+    CY_LOG(@"tabbar compact armed");
+}
+
 /* ---------------- 开屏广告 ---------------- */
 
 static void CYSplashDidAppear(id self_, SEL _cmd, BOOL animated) {
@@ -399,6 +507,7 @@ static void CYInstall(void) {
     CYUnlockVIP();
     CYHookSvipBadges();
     CYHookPromoRows();
+    CYHookTabBar();
     CYBlockSplash();
     CYBlockAdFactory();
     CY_LOG(@"---- install done ----");
