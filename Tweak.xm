@@ -27,7 +27,61 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-#define CY_LOG(fmt, ...) NSLog(@"[CaiyunAdFree] " fmt, ##__VA_ARGS__)
+#define CY_LOG(fmt, ...) do { \
+    NSLog(@"[CaiyunAdFree] " fmt, ##__VA_ARGS__); \
+    CYFileLog([NSString stringWithFormat:fmt, ##__VA_ARGS__]); \
+} while (0)
+
+/* 写文件日志，方便事后验证（NSLog 在 release 里常被过滤） */
+static void CYFileLog(NSString *msg) {
+    static NSString *path = @"/var/mobile/Library/Logs/CaiyunAdFree.log";
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("com.doimty.caiyunadfree.log", DISPATCH_QUEUE_SERIAL);
+        [[NSFileManager defaultManager] createDirectoryAtPath:
+            [path stringByDeletingLastPathComponent]
+            withIntermediateDirectories:YES attributes:nil error:NULL];
+    });
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n",
+                      [NSDate date], msg];
+    dispatch_async(q, ^{
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!fh) {
+            [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        } else {
+            [fh seekToEndOfFile];
+            [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+            [fh closeFile];
+        }
+    });
+}
+
+/* ------------------------------------------------------------------
+   按「类名后缀」找类。
+   Swift 类的运行时名是 _TtC17ColorfulCloudsPro24CYConfigureViewController，
+   CYFindClass(@"ColorfulCloudsPro.CYConfigureViewController") 找不到它；
+   Frida 桥显示的 ColorfulCloudsPro.Xxx 是 demangle 之后的名字。
+   所以统一走 class list 扫描，ObjC / Swift 都能命中。
+   ------------------------------------------------------------------ */
+static Class CYFindClass(NSString *suffix) {
+    if (!suffix.length) return Nil;
+    int count = objc_getClassList(NULL, 0);
+    if (count <= 0) return Nil;
+    Class *buf = (Class *)malloc(sizeof(Class) * count);
+    if (!buf) return Nil;
+    count = objc_getClassList(buf, count);
+    Class hit = Nil;
+    for (int i = 0; i < count; i++) {
+        const char *n = class_getName(buf[i]);
+        if (!n) continue;
+        NSString *name = [NSString stringWithUTF8String:n];
+        if (name.length < suffix.length) continue;
+        if ([name hasSuffix:suffix]) { hit = buf[i]; break; }
+    }
+    free(buf);
+    return hit;
+}
 
 static const double kFarFuture = 4102444800.0;   /* 2100-01-01 UTC */
 static NSString *const kFarDate = @"2099.12.31";
@@ -65,13 +119,13 @@ static void CYHookCls(Class cls, NSString *selName, IMP imp) {
 /* ---------------- 会员 ---------------- */
 
 static void CYUnlockVIP(void) {
-    Class mgr = objc_getClass("CYUserManager");
+    Class mgr = CYFindClass(@"CYUserManager");
     if (mgr) {
         CYHookCls(mgr, @"isVIP", (IMP)CYYES);
         CYHookCls(mgr, @"isSVIP", (IMP)CYYES);
     }
 
-    Class user = objc_getClass("CYUser");
+    Class user = CYFindClass(@"CYUser");
     if (!user) { CY_LOG(@"no CYUser"); return; }
 
     for (NSString *s in @[@"is_vip", @"isVip_ability", @"isSVip_ability",
@@ -135,7 +189,7 @@ static void CYReloadTable(UITableView *tv) {
 }
 
 static void CYHookPromoRows(void) {
-    Class vc = objc_getClass("ColorfulCloudsPro.CYConfigureViewController");
+    Class vc = CYFindClass(@"CYConfigureViewController");
     if (!vc) { CY_LOG(@"no CYConfigureViewController"); return; }
 
     /* heightForRow：命中推广行返回 0 —— 这是「不留空 cell」的关键 */
@@ -188,7 +242,7 @@ static void CYSplashDidAppear(id self_, SEL _cmd, BOOL animated) {
 }
 
 static void CYBlockSplash(void) {
-    Class vc = objc_getClass("CYADLaunchViewController");
+    Class vc = CYFindClass(@"CYADLaunchViewController");
     if (!vc) { CY_LOG(@"no CYADLaunchViewController"); return; }
 
     for (NSString *s in @[@"loadADInfoWithIsHot:hotArray:",
@@ -207,7 +261,7 @@ static void CYBlockSplash(void) {
 /* ---------------- 广告工厂 ---------------- */
 
 static void CYBlockAdFactory(void) {
-    Class c = objc_getClass("CYADFactory");
+    Class c = CYFindClass(@"CYADFactory");
     if (!c) { CY_LOG(@"no CYADFactory"); return; }
     CYHookCls(c, @"initWithType:delegate:", (IMP)CYNil);
     CYHookCls(c, @"initCaiYunWithModel:delegate:", (IMP)CYNil);
@@ -217,11 +271,21 @@ static void CYBlockAdFactory(void) {
 /* ---------------- 入口 ---------------- */
 
 static void CYInstall(void) {
+    CY_LOG(@"---- install begin (v1.1.0) ----");
+    Class mgr = CYFindClass(@"CYUserManager");
+    Class user = CYFindClass(@"CYUser");
+    Class vc0 = CYFindClass(@"CYConfigureViewController");
+    Class splash = CYFindClass(@"CYADLaunchViewController");
+    Class fac = CYFindClass(@"CYADFactory");
+    CY_LOG(@"class probe: manager=%@ user=%@ vc=%@ splash=%@ factory=%@",
+           mgr ? @"Y" : @"N", user ? @"Y" : @"N", vc0 ? @"Y" : @"N",
+           splash ? @"Y" : @"N", fac ? @"Y" : @"N");
+
     CYUnlockVIP();
     CYHookPromoRows();
     CYBlockSplash();
     CYBlockAdFactory();
-    CY_LOG(@"installed");
+    CY_LOG(@"---- install done ----");
 }
 
 __attribute__((constructor))
@@ -234,3 +298,4 @@ static void CaiyunAdFreeInit(void) {
         });
     }
 }
+
