@@ -233,6 +233,10 @@ static void CYHookSvipBadges(void) {
         method_setImplementation(m, imp_implementationWithBlock(^(UIView *self_) {
             ((void (*)(id, SEL))sOrigDidMove)(self_, @selector(didMoveToWindow));
             if (object_getClass(self_) == cellCls) CYHideSvipBadgeOnCell(self_);
+            /* 底部 tab 按钮上屏时，顺手做一次精简 */
+            if ([self_ isKindOfClass:[UIButton class]] && CYIsTabTag(self_.tag)) {
+                CYCompactTabBarFromButton(self_);
+            }
         }));
         CY_LOG(@"hook didMoveToWindow(badge)");
     }
@@ -267,6 +271,8 @@ static void CYHookSvipBadges(void) {
 }
 
 /* ---------------- 推广行：高度归零 ---------------- */
+
+static void CYCompactTabBarFromButton(UIView *btn);
 
 /* 需要塌陷的 cell 类名 */
 static BOOL CYIsPromoCell(NSString *shortName) {
@@ -383,27 +389,12 @@ static UIView *CYBottomBarView(id self_) {
     return (UIView *)v;
 }
 
-static void CYCompactTabBar(id self_) {
-    UIView *container = CYBottomBarView(self_);
-    if (!container) {
-        /* 兜底：把窗口树里所有带 tab tag 的按钮归到同一父视图 */
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                if (w.hidden) continue;
-                __block UIView *c = nil;
-                CYWalkViews(w, ^(UIView *v) {
-                    if (c) return;
-                    NSInteger hits = 0;
-                    for (UIView *sub in v.subviews) if (CYIsTabTag(sub.tag)) hits++;
-                    if (hits >= 2) c = v;
-                });
-                if (c) { container = c; break; }
-            }
-            if (container) break;
-        }
-    }
-    if (!container) { CY_LOG(@"tab: no container"); return; }
+/* 从一个 tab 按钮直接上溯到它的容器，做隐藏 + 重排。
+   不依赖 CYTabBarController 实例、不依赖窗口遍历 —— 按钮自己上屏时就会调。 */
+static void CYCompactTabBarFromButton(UIView *btn) {
+    if (!btn) return;
+    UIView *container = btn.superview;
+    if (!container) return;
 
     UIButton *chatBtn = nil;
     NSMutableArray<UIButton *> *keep = [NSMutableArray array];
@@ -414,10 +405,13 @@ static void CYCompactTabBar(id self_) {
         if (b.tag == CY_TAB_TAG_CHAT) chatBtn = b;
         else [keep addObject:b];
     }
-    if (keep.count < 2) { CY_LOG(@"tab: keep=%lu", (unsigned long)keep.count); return; }
+    if (keep.count < 2) {
+        CY_LOG(@"tab: keep=%lu (skip)", (unsigned long)keep.count);
+        return;
+    }
 
-    /* 藏掉「小助手」—— 不能 removeFromSuperview，CYButton 的自定义清理会阻塞主线程 */
-    if (chatBtn && (!chatBtn.hidden || chatBtn.alpha > 0.0)) {
+    /* 藏「小助手」：不能 removeFromSuperview（CYButton 自定义清理会阻塞主线程） */
+    if (chatBtn && (!chatBtn.hidden || chatBtn.alpha > 0.0 || chatBtn.frame.size.width > 0.5)) {
         chatBtn.hidden = YES;
         chatBtn.alpha = 0.0;
         chatBtn.userInteractionEnabled = NO;
@@ -429,7 +423,6 @@ static void CYCompactTabBar(id self_) {
     if (totalW < 1.0) { CY_LOG(@"tab: width=%.1f", totalW); return; }
     CGFloat cellW = totalW / keep.count;
 
-    /* 已经排好就别再动，避免每帧都触发布局 */
     BOOL needRelayout = NO;
     for (UIButton *b in keep) {
         if (fabs(b.frame.size.width - cellW) > 0.5) { needRelayout = YES; break; }
@@ -443,6 +436,17 @@ static void CYCompactTabBar(id self_) {
         x += cellW;
     }
     CY_LOG(@"tab: reflow %lu -> %.1f each", (unsigned long)keep.count, cellW);
+}
+
+/* 兼容旧签名：传 controller 时先取 _bottomBarView */
+static void CYCompactTabBar(id self_) {
+    UIView *container = CYBottomBarView(self_);
+    if (container) {
+        for (UIView *sub in container.subviews) {
+            if (CYIsTabTag(sub.tag)) { CYCompactTabBarFromButton(sub); return; }
+        }
+    }
+    CY_LOG(@"tab: no container");
 }
 
 static void CYHookTabBar(void) {
