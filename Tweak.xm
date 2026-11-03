@@ -369,19 +369,38 @@ static BOOL CYIsTabTag(NSInteger tag) {
         || tag == CY_TAB_TAG_CHAT || tag == CY_TAB_TAG_MINE;
 }
 
-static void CYCompactTabBar(UIView *tabbarRoot) {
-    if (!tabbarRoot) return;
+/* 直接从 ivar 读 bottomBarView —— 它不在 tabBarController.view 的子树里
+   （tb.view 只有一个隐藏的 UITabBar，底部栏是另挂的一个 UIView） */
+static UIView *CYBottomBarView(id self_) {
+    if (!self_) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(self_), "_bottomBarView");
+    if (!iv) return nil;
+    ptrdiff_t off = ivar_getOffset(iv);
+    void *slot = (uint8_t *)(__bridge void *)self_ + off;
+    id v = (__bridge id)(*(void **)slot);
+    return [v isKindOfClass:[UIView class]] ? (UIView *)v : nil;
+}
 
-    /* 底部栏是自绘的：找到第一个直接包含 tag=100..104 子按钮的容器 */
-    __block UIView *container = nil;
-    CYWalkViews(tabbarRoot, ^(UIView *v) {
-        if (container) return;
-        NSInteger hits = 0;
-        for (UIView *sub in v.subviews) {
-            if (CYIsTabTag(sub.tag)) hits++;
+static void CYCompactTabBar(id self_) {
+    UIView *container = CYBottomBarView(self_);
+    if (!container) {
+        /* 兜底：把窗口树里所有带 tab tag 的按钮归到同一父视图 */
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.hidden) continue;
+                __block UIView *c = nil;
+                CYWalkViews(w, ^(UIView *v) {
+                    if (c) return;
+                    NSInteger hits = 0;
+                    for (UIView *sub in v.subviews) if (CYIsTabTag(sub.tag)) hits++;
+                    if (hits >= 2) c = v;
+                });
+                if (c) { container = c; break; }
+            }
+            if (container) break;
         }
-        if (hits >= 2) container = v;
-    });
+    }
     if (!container) return;
 
     UIButton *chatBtn = nil;
@@ -400,6 +419,7 @@ static void CYCompactTabBar(UIView *tabbarRoot) {
         chatBtn.hidden = YES;
         chatBtn.alpha = 0.0;
         chatBtn.userInteractionEnabled = NO;
+        chatBtn.frame = CGRectMake(0, 0, 0, 0);
         CY_LOG(@"tab: hide 小助手");
     }
 
@@ -436,7 +456,7 @@ static void CYHookTabBar(void) {
 
     method_setImplementation(m, imp_implementationWithBlock(^(UIViewController *self_) {
         ((void (*)(id, SEL))sOrigLayout)(self_, @selector(viewDidLayoutSubviews));
-        CYCompactTabBar(self_.view);
+        CYCompactTabBar(self_);
     }));
     CY_LOG(@"hook viewDidLayoutSubviews");
 
@@ -450,7 +470,8 @@ static void CYHookTabBar(void) {
             if (![scene isKindOfClass:[UIWindowScene class]]) continue;
             for (UIWindow *w in ((UIWindowScene *)scene).windows) {
                 if (w.hidden) continue;
-                CYCompactTabBar(w);
+                UIViewController *root = w.rootViewController;
+                if (object_getClass(root) == tbCls) CYCompactTabBar(root);
             }
         }
     });
