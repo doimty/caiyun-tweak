@@ -32,20 +32,19 @@
     CYFileLog([NSString stringWithFormat:fmt, ##__VA_ARGS__]); \
 } while (0)
 
-/* 写文件日志，方便事后验证（NSLog 在 release 里常被过滤） */
+/* 写文件日志到 App 自己的沙箱（/var/mobile/Library/Logs 对 App 不可写） */
 static void CYFileLog(NSString *msg) {
-    static NSString *path = @"/var/mobile/Library/Logs/CaiyunAdFree.log";
     static dispatch_queue_t q;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         q = dispatch_queue_create("com.doimty.caiyunadfree.log", DISPATCH_QUEUE_SERIAL);
-        [[NSFileManager defaultManager] createDirectoryAtPath:
-            [path stringByDeletingLastPathComponent]
-            withIntermediateDirectories:YES attributes:nil error:NULL];
     });
-    NSString *line = [NSString stringWithFormat:@"%@ %@\n",
-                      [NSDate date], msg];
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
     dispatch_async(q, ^{
+        NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                            NSUserDomainMask, YES).firstObject;
+        if (!dir.length) return;
+        NSString *path = [dir stringByAppendingPathComponent:@"CaiyunAdFree.log"];
         NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
         if (!fh) {
             [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
@@ -149,6 +148,121 @@ static void CYUnlockVIP(void) {
     CYHookInst(user, @"isContainsVIPType:", (IMP)CYYES);
 
     CY_LOG(@"VIP unlocked");
+}
+
+/* ---------------- 图层格子 SVIP 角标 ----------------
+   图层面板里每个格子的右上角 SVIP 角标来自 CYMapItemToastCellV2 的
+   $__lazy_storage_$_svipIcon（UIImageView），由 layout 时按模型字段显隐，
+   跟 CYUser.isVIP 没有关系 —— 只改会员判定它照样显示，这就是
+   「功能已解锁但角标还在」的原因。会员既然全开，角标一律藏掉。
+   ---------------------------------------------------------------- */
+
+static NSArray<NSString *> *CYSvipIconIvarNames(void) {
+    return @[@"$__lazy_storage_$_svipIcon", @"svipIcon"];
+}
+
+/* 枚举 ivar 找偏移；类/方法对象都是运行时 proxy，状态只能存普通 C 静态变量 */
+static BOOL CYFindIvarOffset(Class cls, NSString *name, ptrdiff_t *outOffset,
+                             const char **outType) {
+    if (!cls || !name.length) return NO;
+    unsigned int count = 0;
+    Ivar *ivars = class_copyIvarList(cls, &count);
+    if (!ivars) return NO;
+    BOOL found = NO;
+    for (unsigned int i = 0; i < count; i++) {
+        const char *n = ivar_getName(ivars[i]);
+        if (!n) continue;
+        if (strcmp(n, name.UTF8String) == 0) {
+            *outOffset = ivar_getOffset(ivars[i]);
+            if (outType) *outType = ivar_getTypeEncoding(ivars[i]);
+            found = YES;
+            break;
+        }
+    }
+    free(ivars);
+    return found;
+}
+
+static void CYHideSvipBadgeOnCell(id cell) {
+    Class cls = object_getClass(cell);
+    if (!cls) return;
+    static ptrdiff_t offsets[] = {0, 0};
+    static BOOL probed = NO;
+    static int foundCount = 0;
+    static int probeTries = 0;
+
+    if (!probed || !foundCount) {
+        if (probeTries > 200) return;   /* 类还没准备好就放弃这一次 */
+        probeTries++;
+        NSArray *names = CYSvipIconIvarNames();
+        foundCount = 0;
+        for (int i = 0; i < (int)names.count; i++) {
+            ptrdiff_t off = 0;
+            if (CYFindIvarOffset(cls, names[i], &off, NULL)) {
+                offsets[foundCount] = off;
+                foundCount++;
+            }
+        }
+        probed = (foundCount > 0);
+    }
+    if (!foundCount) return;
+
+    for (int i = 0; i < foundCount; i++) {
+        __unsafe_unretained id *slot = (__unsafe_unretained id *)((uint8_t *)(__bridge void *)cell
+                                                                  + offsets[i]);
+        id icon = *slot;
+        if (!icon) continue;
+        if (![icon isKindOfClass:[UIView class]]) continue;
+        UIView *v = (UIView *)icon;
+        if (!v.hidden) v.hidden = YES;
+        if (v.alpha > 0.0) v.alpha = 0.0;
+    }
+}
+
+static void CYHookSvipBadges(void) {
+    Class cellCls = CYFindClass(@"CYMapItemToastCellV2");
+    if (!cellCls) { CY_LOG(@"no CYMapItemToastCellV2"); return; }
+
+    /* 1. 新 cell 上屏即藏 */
+    Method m = class_getInstanceMethod([UIView class], @selector(didMoveToWindow));
+    if (m) {
+        IMP orig = method_getImplementation(m);
+        static IMP sOrigDidMove;
+        sOrigDidMove = orig;
+        method_setImplementation(m, imp_implementationWithBlock(^(UIView *self_) {
+            ((void (*)(id, SEL))sOrigDidMove)(self_, @selector(didMoveToWindow));
+            if (object_getClass(self_) == cellCls) CYHideSvipBadgeOnCell(self_);
+        }));
+        CY_LOG(@"hook didMoveToWindow(badge)");
+    }
+
+    /* 2. 定时兜底：cell 复用会重置 hidden */
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                     dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 400ull * NSEC_PER_MSEC),
+                              400ull * NSEC_PER_MSEC, 100ull * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        Class c = cellCls;
+        if (!c) return;
+        unsigned int count = 0;
+        /* 用 objc_getClassList 太贵，这里只处理当前窗口里的 collectionView */
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.hidden) continue;
+                NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
+                while (stack.count) {
+                    UIView *v = stack.lastObject;
+                    [stack removeLastObject];
+                    if (object_getClass(v) == c) CYHideSvipBadgeOnCell(v);
+                    [stack addObjectsFromArray:v.subviews];
+                }
+            }
+        }
+        (void)count;
+    });
+    dispatch_resume(timer);
+    CY_LOG(@"badge timer armed");
 }
 
 /* ---------------- 推广行：高度归零 ---------------- */
@@ -282,6 +396,7 @@ static void CYInstall(void) {
            splash ? @"Y" : @"N", fac ? @"Y" : @"N");
 
     CYUnlockVIP();
+    CYHookSvipBadges();
     CYHookPromoRows();
     CYBlockSplash();
     CYBlockAdFactory();
