@@ -208,9 +208,10 @@ static void CYHideSvipBadgeOnCell(id cell) {
     if (!foundCount) return;
 
     for (int i = 0; i < foundCount; i++) {
-        __unsafe_unretained id *slot = (__unsafe_unretained id *)((uint8_t *)(__bridge void *)cell
-                                                                  + offsets[i]);
-        id icon = *slot;
+        /* ARC 下不能把 uint8_t* 直接转成 __unsafe_unretained id*，
+           借由 void* 中转 + 局部非 ARC 指针读写 */
+        void *slot = (uint8_t *)(__bridge void *)cell + offsets[i];
+        id icon = (__bridge id)(*(void **)slot);
         if (!icon) continue;
         if (![icon isKindOfClass:[UIView class]]) continue;
         UIView *v = (UIView *)icon;
