@@ -466,6 +466,13 @@ static void CYCompactTabBarFromButton(UIView *btn) {
         return;
     }
 
+    /* 按 tag 排序，保证 天气(100) / 降水图(101) / 我的(104) 的顺序与 subviews 顺序无关 */
+    [keep sortUsingComparator:^NSComparisonResult(UIButton *a, UIButton *b) {
+        if (a.tag < b.tag) return NSOrderedAscending;
+        if (a.tag > b.tag) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+
     /* 藏「小助手」：不能 removeFromSuperview（CYButton 自定义清理会阻塞主线程） */
     if (chatBtn && (!chatBtn.hidden || chatBtn.alpha > 0.0 || chatBtn.frame.size.width > 0.5)) {
         chatBtn.hidden = YES;
@@ -513,40 +520,119 @@ static void CYCompactTabBar(id self_) {
     CY_LOG(@"tab: no container");
 }
 
+/* 把「小助手」从 bottomButtonArray 里摘掉 —— 这是自适应的关键：
+   底部栏按这个数组的 count 均分宽度，数组变 3 项，App 自己就算出 428/3，
+   不需要我们在外面跟它对冲（之前反复 reflow 就是两边互相覆盖）。
+   只操作数组 + hidden，绝不 removeFromSuperview（CYButton 清理会阻塞主线程）。 */
+static void CYDropChatFromButtonArray(id tbController) {
+    if (!tbController) return;
+    Class cls = object_getClass(tbController);
+    Ivar iv = class_getInstanceVariable(cls, "_bottomButtonArray");
+    if (!iv) { CY_LOG(@"tab: no _bottomButtonArray"); return; }
+
+    ptrdiff_t off = ivar_getOffset(iv);
+    void *slot = (uint8_t *)(__bridge void *)tbController + off;
+    id raw = (__bridge id)(*(void **)slot);
+    if (![raw isKindOfClass:[NSMutableArray class]]) { CY_LOG(@"tab: array not mutable"); return; }
+
+    __unsafe_unretained NSMutableArray *arr = (__unsafe_unretained NSMutableArray *)raw;
+    BOOL removed = NO;
+    for (NSInteger i = (NSInteger)arr.count - 1; i >= 0; i--) {
+        id item = arr[(NSUInteger)i];
+        if (![item isKindOfClass:[UIView class]]) continue;
+        UIView *v = (UIView *)item;
+        if (v.tag != CY_TAB_TAG_CHAT) continue;
+        v.hidden = YES;
+        v.alpha = 0.0;
+        v.userInteractionEnabled = NO;
+        v.frame = CGRectMake(0, 0, 0, 0);
+        [arr removeObjectAtIndex:(NSUInteger)i];
+        removed = YES;
+        CY_LOG(@"tab: dropped from array, now=%lu", (unsigned long)arr.count);
+    }
+    if (removed) {
+        UIView *container = CYBottomBarView(tbController);
+        if (container) {
+            [container setNeedsLayout];
+            [container layoutIfNeeded];
+        }
+    }
+}
+
+/* 从 ivar 读 isShowChat 并置 0，避免 App 刷新时把小助手加回来 */
+static void CYForceHideChatFlag(id tbController) {
+    if (!tbController) return;
+    Class cls = object_getClass(tbController);
+    Ivar iv = class_getInstanceVariable(cls, "_isShowChat");
+    if (!iv) return;
+    BOOL *p = (BOOL *)((uint8_t *)(__bridge void *)tbController + ivar_getOffset(iv));
+    if (*p) {
+        *p = NO;
+        CY_LOG(@"tab: isShowChat -> NO");
+    }
+}
+
 static void CYHookTabBar(void) {
     Class tbCls = CYFindClass(@"CYTabBarController");
     if (!tbCls) { CY_LOG(@"no CYTabBarController"); return; }
 
-    Method m = class_getInstanceMethod(tbCls, @selector(viewDidLayoutSubviews));
-    if (!m) { CY_LOG(@"no viewDidLayoutSubviews"); return; }
+    /* 1. 每个 tab 按钮自己的 layoutSubviews 之后纠正 —— 这样每次布局我的写入都是最后一次，
+          不会出现「App 改回去 → 我再改 → 闪烁」的对冲。 */
+    Class btnCls = CYFindClass(@"CYButton");
+    if (btnCls) {
+        Method bm = class_getInstanceMethod(btnCls, @selector(layoutSubviews));
+        if (bm) {
+            IMP origBtn = method_getImplementation(bm);
+            static IMP sOrigBtnLayout;
+            sOrigBtnLayout = origBtn;
+            method_setImplementation(bm, imp_implementationWithBlock(^(UIButton *self_) {
+                ((void (*)(id, SEL))sOrigBtnLayout)(self_, @selector(layoutSubviews));
+                if (CYIsTabTag(self_.tag)) CYCompactTabBarFromButton(self_);
+            }));
+            CY_LOG(@"hook CYButton layoutSubviews");
+        }
+    }
 
-    IMP orig = method_getImplementation(m);
-    static IMP sOrigLayout;
-    sOrigLayout = orig;
+    /* 2. 控制器的布局 / 刷新入口：顺便摘掉数组里的那一项（让 App 自己按 3 项排） */
+    NSArray<NSString *> *entrySels = @[@"viewDidLayoutSubviews",
+                                       @"refreshBottomView",
+                                       @"refreshSystemBottomView",
+                                       @"refreshGlassBottomView"];
+    for (NSString *name in entrySels) {
+        SEL sel = NSSelectorFromString(name);
+        Method m = class_getInstanceMethod(tbCls, sel);
+        if (!m) continue;
+        IMP orig = method_getImplementation(m);
+        /* 每个 sel 需要独立的 static 槽位 */
+        static IMP sOrig[4];
+        NSUInteger idx = (NSUInteger)[entrySels indexOfObject:name];
+        if (idx >= 4) continue;
+        sOrig[idx] = orig;
+        IMP newImp = imp_implementationWithBlock(^(UIViewController *self_) {
+            ((void (*)(id, SEL))sOrig[idx])(self_, sel);
+            CYForceHideChatFlag(self_);
+            CYDropChatFromButtonArray(self_);
+            CYCompactTabBar(self_);
+        });
+        method_setImplementation(m, newImp);
+        CY_LOG(@"hook %@", name);
+    }
 
-    method_setImplementation(m, imp_implementationWithBlock(^(UIViewController *self_) {
-        ((void (*)(id, SEL))sOrigLayout)(self_, @selector(viewDidLayoutSubviews));
-        CYCompactTabBar(self_);
-    }));
-    CY_LOG(@"hook viewDidLayoutSubviews");
-
-    /* 再兜一层：定时兜底（切页 / 刷新底部栏都会重建 frame） */
-    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                                     dispatch_get_main_queue());
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 1ull * NSEC_PER_SEC),
-                              1ull * NSEC_PER_SEC, 100ull * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(timer, ^{
+    /* 3. 首帧兜底：只跑一次，不再用 1 秒定时器反复冲刷（之前那才是抖动来源） */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
         for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
             if (![scene isKindOfClass:[UIWindowScene class]]) continue;
             for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                if (w.hidden) continue;
                 UIViewController *root = w.rootViewController;
-                if (object_getClass(root) == tbCls) CYCompactTabBar(root);
+                if (object_getClass(root) != tbCls) continue;
+                CYForceHideChatFlag(root);
+                CYDropChatFromButtonArray(root);
+                CYCompactTabBar(root);
             }
         }
     });
-    dispatch_resume(timer);
-    CY_LOG(@"tabbar compact armed");
+    CY_LOG(@"tabbar hooks ready");
 }
 
 /* ---------------- 开屏广告 ---------------- */
