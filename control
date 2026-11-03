@@ -1,0 +1,9 @@
+Package: com.doimty.caiyunadfree
+Name: 彩云天气去广告 + 会员
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: 彩云天气 Pro：解除开屏广告与「我的」页推广位（活动 banner / 奖励计划），并解锁会员判定（VIP/SVIP 标志位全开、到期时间拉远到 2099-12-31）。
+Maintainer: doimty
+Author: doimty
+Section: Tweaks
+Depends: mobilesubstrate
