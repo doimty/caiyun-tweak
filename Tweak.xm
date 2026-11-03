@@ -224,26 +224,38 @@ static void CYHideSvipBadgeOnCell(id cell) {
     }
 }
 
+/* 早期钩子：只依赖 UIView，不依赖 App 的类，所以在 constructor 里立刻装 —— 
+   否则 tab 会先按 4 等分画出来再被纠正，看到的就是「延迟隐藏」。 */
+static void CYInstallEarlyHooks(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+
+    Method m = class_getInstanceMethod([UIView class], @selector(didMoveToWindow));
+    if (!m) return;
+    IMP orig = method_getImplementation(m);
+    static IMP sOrigDidMove;
+    sOrigDidMove = orig;
+
+    method_setImplementation(m, imp_implementationWithBlock(^(UIView *self_) {
+        ((void (*)(id, SEL))sOrigDidMove)(self_, @selector(didMoveToWindow));
+        /* 底部 tab 按钮上屏时立刻精简 */
+        if ([self_ isKindOfClass:[UIButton class]] && CYIsTabTag(self_.tag)) {
+            CYCompactTabBarFromButton(self_);
+            return;
+        }
+        /* SVIP 角标：按类名后缀判断，早期类可能还没注册也能命中 */
+        NSString *cn = NSStringFromClass(object_getClass(self_));
+        if ([cn hasSuffix:@"CYMapItemToastCellV2"]) CYHideSvipBadgeOnCell(self_);
+    }));
+    CY_LOG(@"hook didMoveToWindow (early)");
+}
+
 static void CYHookSvipBadges(void) {
     Class cellCls = CYFindClass(@"CYMapItemToastCellV2");
     if (!cellCls) { CY_LOG(@"no CYMapItemToastCellV2"); return; }
 
-    /* 1. 新 cell 上屏即藏 */
-    Method m = class_getInstanceMethod([UIView class], @selector(didMoveToWindow));
-    if (m) {
-        IMP orig = method_getImplementation(m);
-        static IMP sOrigDidMove;
-        sOrigDidMove = orig;
-        method_setImplementation(m, imp_implementationWithBlock(^(UIView *self_) {
-            ((void (*)(id, SEL))sOrigDidMove)(self_, @selector(didMoveToWindow));
-            if (object_getClass(self_) == cellCls) CYHideSvipBadgeOnCell(self_);
-            /* 底部 tab 按钮上屏时，顺手做一次精简 */
-            if ([self_ isKindOfClass:[UIButton class]] && CYIsTabTag(self_.tag)) {
-                CYCompactTabBarFromButton(self_);
-            }
-        }));
-        CY_LOG(@"hook didMoveToWindow(badge)");
-    }
+    /* didMoveToWindow 已在早期钩子里装好，这里只补 SVIP 角标的定时兜底 */
 
     /* 2. 定时兜底：cell 复用会重置 hidden */
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
@@ -391,6 +403,48 @@ static UIView *CYBottomBarView(id self_) {
     return (UIView *)v;
 }
 
+/* 按钮内部重排：CYButton 的图标/文字是手动摆 frame 的（不是 Auto Layout），
+   只改外面按钮的 frame，内部图标仍停在按旧宽度算出的居中位置 → 看起来偏左。
+   所以按「label 的宽度」算出参考宽度，把图标和红点整体平移，label 拉满新宽度。 */
+static void CYRelayoutTabButton(UIButton *btn) {
+    if (!btn) return;
+    CGFloat W = btn.bounds.size.width;
+    if (W < 1.0) return;
+
+    UILabel *label = nil;
+    for (UIView *sub in btn.subviews) {
+        if ([sub isKindOfClass:[UILabel class]]) { label = (UILabel *)sub; break; }
+    }
+    if (!label) {
+        /* 没有文字就当普通按钮，用当前宽度居中图标即可 */
+        for (UIView *sub in btn.subviews) {
+            if (![sub isKindOfClass:[UIImageView class]]) continue;
+            CGRect f = sub.frame;
+            CGFloat nx = (W - f.size.width) / 2.0;
+            if (fabs(f.origin.x - nx) > 0.5) sub.frame = CGRectMake(nx, f.origin.y, f.size.width, f.size.height);
+        }
+        return;
+    }
+
+    CGFloat refW = label.frame.size.width;
+    if (refW < 1.0) refW = W;
+    CGFloat deltaX = (W - refW) / 2.0;
+
+    for (UIView *sub in btn.subviews) {
+        CGRect f = sub.frame;
+        if (sub == label) {
+            if (fabs(f.origin.x) > 0.5 || fabs(f.size.width - W) > 0.5) {
+                sub.frame = CGRectMake(0, f.origin.y, W, f.size.height);
+            }
+        } else {
+            /* 图标、红点等：整体跟着按钮宽度变化平移 */
+            if (fabs(deltaX) > 0.5) {
+                sub.frame = CGRectMake(f.origin.x + deltaX, f.origin.y, f.size.width, f.size.height);
+            }
+        }
+    }
+}
+
 /* 从一个 tab 按钮直接上溯到它的容器，做隐藏 + 重排。
    不依赖 CYTabBarController 实例、不依赖窗口遍历 —— 按钮自己上屏时就会调。 */
 static void CYCompactTabBarFromButton(UIView *btn) {
@@ -426,8 +480,15 @@ static void CYCompactTabBarFromButton(UIView *btn) {
     CGFloat cellW = totalW / keep.count;
 
     BOOL needRelayout = NO;
+    CGFloat expectX = 0;
     for (UIButton *b in keep) {
-        if (fabs(b.frame.size.width - cellW) > 0.5) { needRelayout = YES; break; }
+        if (fabs(b.frame.origin.x - expectX) > 0.5 ||
+            fabs(b.frame.size.width - cellW) > 0.5) { needRelayout = YES; break; }
+        /* 外面位置对了，但内部图标/文字还按旧宽度摆也要修 */
+        UILabel *lbl = nil;
+        for (UIView *s in b.subviews) if ([s isKindOfClass:[UILabel class]]) { lbl = (UILabel *)s; break; }
+        if (lbl && fabs(lbl.frame.size.width - cellW) > 0.5) { needRelayout = YES; break; }
+        expectX += cellW;
     }
     if (!needRelayout) return;
 
@@ -435,6 +496,7 @@ static void CYCompactTabBarFromButton(UIView *btn) {
     for (UIButton *b in keep) {
         CGRect f = b.frame;
         b.frame = CGRectMake(x, f.origin.y, cellW, f.size.height);
+        CYRelayoutTabButton(b);
         x += cellW;
     }
     CY_LOG(@"tab: reflow %lu -> %.1f each", (unsigned long)keep.count, cellW);
@@ -550,7 +612,15 @@ static void CYInstall(void) {
 __attribute__((constructor))
 static void CaiyunAdFreeInit(void) {
     @autoreleasepool {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+        /* 第一步：立刻装 UIView didMoveToWindow。
+           它只依赖 UIKit，不依赖 App 的类，所以能抢在第一帧之前生效，
+           tab 精简和 SVIP 角标都不用等 —— 否则会先画出 4 等分再纠正。 */
+        @try { CYInstallEarlyHooks(); }
+        @catch (NSException *e) { CY_LOG(@"early hooks failed: %@", e); }
+
+        /* 第二步：需要 App 自己类的 hook（会员 / 广告 / 表格），
+           这些类可能还没注册，稍等一下。 */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             @try { CYInstall(); }
             @catch (NSException *e) { CY_LOG(@"install failed: %@", e); }
