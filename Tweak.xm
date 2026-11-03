@@ -535,7 +535,7 @@ static void CYDropChatFromButtonArray(id tbController) {
     id raw = (__bridge id)(*(void **)slot);
     if (![raw isKindOfClass:[NSMutableArray class]]) { CY_LOG(@"tab: array not mutable"); return; }
 
-    __unsafe_unretained NSMutableArray *arr = (__unsafe_unretained NSMutableArray *)raw;
+    __unsafe_unretained NSMutableArray *arr = (NSMutableArray *)raw;
     BOOL removed = NO;
     for (NSInteger i = (NSInteger)arr.count - 1; i >= 0; i--) {
         id item = arr[(NSUInteger)i];
