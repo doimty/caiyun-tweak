@@ -14,6 +14,10 @@
    CYUserManager +isVIP/+isSVIP 恒 YES
    CYUser 各类 vip 标志位恒 YES，到期时间拉到 2100，到期文案 2099.12.31
 
+   ── 截图分享 ────────────────────────────────────────────
+   仅丢弃 App 进程内的 UIApplicationUserDidTakeScreenshotNotification，
+   去掉截屏后的分享面板；不影响系统截图和手动分享。
+
    ── Frida 侧踩过的三个坑（写 tweak 时同样适用）──────────
    * ObjC 类对象 / ObjC.Method 都是 proxy，**不能挂自定义属性**，
      否则 `cannot set property` 会让整段 hook 静默失效 → 用普通对象记状态
@@ -119,6 +123,68 @@ static void CYHookCls(Class cls, NSString *selName, IMP imp) {
     Method m = class_getClassMethod(cls, NSSelectorFromString(selName));
     if (!m) { CY_LOG(@"miss +%@ %@", NSStringFromClass(cls), selName); return; }
     method_setImplementation(m, imp);
+}
+
+/* ---------------- 截图分享面板 ---------------- */
+
+typedef void (*CYPostNotification2IMP)(id, SEL, NSNotificationName, id);
+typedef void (*CYPostNotification3IMP)(id, SEL, NSNotificationName, id, NSDictionary *);
+
+static CYPostNotification2IMP CYOriginalPostNotification2;
+static CYPostNotification3IMP CYOriginalPostNotification3;
+
+static void CYNotificationPost2(id self_, SEL _cmd, NSNotificationName name, id object) {
+    if ([name isEqualToString:UIApplicationUserDidTakeScreenshotNotification]) return;
+    CYOriginalPostNotification2(self_, _cmd, name, object);
+}
+
+static void CYNotificationPost3(id self_, SEL _cmd, NSNotificationName name,
+                                id object, NSDictionary *userInfo) {
+    if ([name isEqualToString:UIApplicationUserDidTakeScreenshotNotification]) return;
+    CYOriginalPostNotification3(self_, _cmd, name, object, userInfo);
+}
+
+static void CYInstallScreenshotShareBlock(void) {
+    static BOOL sInstalled = NO;
+    if (sInstalled) return;
+    sInstalled = YES;
+
+    Class centerClass = [NSNotificationCenter class];
+    int installed = 0;
+
+    Method m2 = class_getInstanceMethod(
+        centerClass, @selector(postNotificationName:object:));
+    if (m2) {
+        CYPostNotification2IMP original =
+            (CYPostNotification2IMP)method_getImplementation(m2);
+        if (original) {
+            /* 先发布原 IMP，再暴露 replacement，避免并发通知落入空函数指针。 */
+            CYOriginalPostNotification2 = original;
+            IMP previous = method_setImplementation(m2, (IMP)CYNotificationPost2);
+            if (previous) CYOriginalPostNotification2 = (CYPostNotification2IMP)previous;
+            installed++;
+        }
+    }
+
+    Method m3 = class_getInstanceMethod(
+        centerClass, @selector(postNotificationName:object:userInfo:));
+    if (m3) {
+        CYPostNotification3IMP original =
+            (CYPostNotification3IMP)method_getImplementation(m3);
+        if (original) {
+            /* 先发布原 IMP，再暴露 replacement，避免并发通知落入空函数指针。 */
+            CYOriginalPostNotification3 = original;
+            IMP previous = method_setImplementation(m3, (IMP)CYNotificationPost3);
+            if (previous) CYOriginalPostNotification3 = (CYPostNotification3IMP)previous;
+            installed++;
+        }
+    }
+
+    if (installed == 2) {
+        CY_LOG(@"screenshot notification blocked (2/2)");
+    } else {
+        CY_LOG(@"screenshot notification hook incomplete (%d/2)", installed);
+    }
 }
 
 /* ---------------- 会员 ---------------- */
@@ -610,11 +676,12 @@ static void CYHookTabBar(void) {
        重复 hook 会把 static 保存的原 IMP 覆盖成「我们自己的包装函数」，
        包装函数再调它自己 → 无限递归 → 栈溢出崩溃。 */
     static BOOL sTabBarHooked = NO;
-    if (sTabBarHooked) { CY_LOG(@"tabbar already hooked (skip)"); return; }
-    sTabBarHooked = YES;
-
     Class tbCls = CYFindClass(@"CYTabBarController");
     if (!tbCls) { CY_LOG(@"no CYTabBarController"); return; }
+    /* 必须先确认类存在再置位；否则会员类先触发 CYInstall 时，
+       后续等 CYTabBarController 的回调会被这里永久跳过。 */
+    if (sTabBarHooked) { CY_LOG(@"tabbar already hooked (skip)"); return; }
+    sTabBarHooked = YES;
 
     /* 1. 每个 tab 按钮自己的 layoutSubviews 之后纠正 —— 这样每次布局我的写入都是最后一次，
           不会出现「App 改回去 → 我再改 → 闪烁」的对冲。 */
@@ -729,7 +796,7 @@ static void CYInstall(void) {
     if (sInstalled) { CY_LOG(@"install skipped (already done)"); return; }
     sInstalled = YES;
 
-    CY_LOG(@"---- install begin (v1.2.0) ----");
+    CY_LOG(@"---- install begin (v1.4.0) ----");
     Class mgr = CYFindClass(@"CYUserManager");
     Class user = CYFindClass(@"CYUser");
     Class vc0 = CYFindClass(@"CYConfigureViewController");
@@ -770,6 +837,10 @@ static void CYWaitForClass(NSString *suffix, void (^onReady)(Class), int triesLe
 __attribute__((constructor))
 static void CaiyunAdFreeInit(void) {
     @autoreleasepool {
+        /* 截图通知只依赖 Foundation，最优先安装；失败不影响后续 hook。 */
+        @try { CYInstallScreenshotShareBlock(); }
+        @catch (NSException *e) { CY_LOG(@"screenshot hook failed: %@", e); }
+
         /* 第一步：立刻装 UIView didMoveToWindow（只依赖 UIKit，第一帧之前生效） */
         @try { CYInstallEarlyHooks(); }
         @catch (NSException *e) { CY_LOG(@"early hooks failed: %@", e); }

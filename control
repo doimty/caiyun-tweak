@@ -1,8 +1,8 @@
 Package: com.doimty.caiyunadfree
 Name: 彩云天气去广告 + 会员
-Version: 1.3.0
+Version: 1.4.0
 Architecture: iphoneos-arm64
-Description: 彩云天气 Pro：解锁会员（VIP/SVIP 标志位全开、到期时间 2099-12-31、图层 SVIP 角标清除）+ 精简底部栏（隐藏「小助手」并把剩余 3 个 tab 均分重排）+ 去广告（开屏跳过、我的页推广行高度归零、广告工厂不产出）。
+Description: 彩云天气 Pro：解锁会员（VIP/SVIP 标志位全开、到期时间 2099-12-31、图层 SVIP 角标清除）+ 精简底部栏（隐藏「小助手」并把剩余 3 个 tab 均分重排）+ 去广告（开屏跳过、我的页推广行高度归零、广告工厂不产出）+ 屏蔽截图通知触发的分享面板。
 Maintainer: doimty
 Author: doimty
 Section: Tweaks
